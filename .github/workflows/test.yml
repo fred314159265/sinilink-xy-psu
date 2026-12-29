@@ -19,6 +19,8 @@ jobs:
       run: sudo apt-get update && sudo apt-get install -y libudev-dev
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: thumbv7em-none-eabihf
     - name: Cache dependencies
       uses: actions/cache@v4
       with:
@@ -26,10 +28,16 @@ jobs:
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
+    - name: Check bare-metal no_std build
+      run: cargo check --locked --lib --features no_std --target thumbv7em-none-eabihf
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --locked --verbose
+    - name: Run tests with all features
+      run: cargo test --locked --all-features --verbose
     - name: Run clippy
-      run: cargo clippy -- -D warnings
+      run: cargo clippy --locked --all-targets --all-features -- -D warnings
+    - name: Check documentation
+      run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
     - name: Check formatting
       run: cargo fmt --all -- --check

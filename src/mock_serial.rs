@@ -26,6 +26,8 @@ pub enum MockSerialError {
     SimulatedError,
     /// Would block - no data available
     WouldBlock,
+    /// Simulated interrupted error
+    Interrupted,
 }
 
 impl core::fmt::Display for MockSerialError {
@@ -36,6 +38,7 @@ impl core::fmt::Display for MockSerialError {
             MockSerialError::InvalidData => write!(f, "Invalid data"),
             MockSerialError::SimulatedError => write!(f, "Simulated error for testing"),
             MockSerialError::WouldBlock => write!(f, "Would block - no data available"),
+            MockSerialError::Interrupted => write!(f, "Operation interrupted"),
         }
     }
 }
@@ -50,6 +53,7 @@ impl embedded_io::Error for MockSerialError {
             MockSerialError::InvalidData => embedded_io::ErrorKind::InvalidData,
             MockSerialError::SimulatedError => embedded_io::ErrorKind::Other,
             MockSerialError::WouldBlock => embedded_io::ErrorKind::Other,
+            MockSerialError::Interrupted => embedded_io::ErrorKind::Interrupted,
         }
     }
 }
@@ -162,6 +166,285 @@ impl MockSerial {
     }
 }
 
+/// A deterministic test transport for verifying exact Modbus framing,
+/// multi-transaction sequences, fragmented reads, EOF handling, and error propagation.
+pub struct ScriptedSerial {
+    /// Queued read actions executed in order across `read()` calls.
+    actions: heapless::Vec<ReadAction, 64>,
+    action_idx: usize,
+    /// All bytes written to the transport (each `write_all` appends here).
+    writes: heapless::Vec<heapless::Vec<u8, 128>, 16>,
+    current_write: heapless::Vec<u8, 128>,
+    write_actions: heapless::Vec<WriteAction, 32>,
+    write_action_idx: usize,
+    flush_actions: heapless::Vec<FlushAction, 16>,
+    flush_action_idx: usize,
+    flush_count: usize,
+    read_count: usize,
+    max_reads: usize,
+    /// Maximum bytes returned per `read()` call (to simulate fragmented UART reads).
+    max_chunk: usize,
+    chunk_offset: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum WriteAction {
+    /// Accept at most `usize` bytes on this `write()` call.
+    Partial(usize),
+    /// Return an error on this `write()` call.
+    Error(MockSerialErrorKind),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum FlushAction {
+    Ok,
+    Error(MockSerialErrorKind),
+}
+
+#[derive(Clone, Debug)]
+pub enum ReadAction {
+    Bytes(heapless::Vec<u8, 128>),
+    Eof,
+    Error(MockSerialErrorKind),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum MockSerialErrorKind {
+    Timeout,
+    SimulatedOther,
+    Interrupted,
+}
+
+impl From<MockSerialErrorKind> for MockSerialError {
+    fn from(kind: MockSerialErrorKind) -> Self {
+        match kind {
+            MockSerialErrorKind::Timeout => MockSerialError::Timeout,
+            MockSerialErrorKind::SimulatedOther => MockSerialError::SimulatedError,
+            MockSerialErrorKind::Interrupted => MockSerialError::Interrupted,
+        }
+    }
+}
+
+impl ScriptedSerial {
+    pub fn new() -> Self {
+        Self {
+            actions: heapless::Vec::new(),
+            action_idx: 0,
+            writes: heapless::Vec::new(),
+            current_write: heapless::Vec::new(),
+            write_actions: heapless::Vec::new(),
+            write_action_idx: 0,
+            flush_actions: heapless::Vec::new(),
+            flush_action_idx: 0,
+            flush_count: 0,
+            read_count: 0,
+            max_reads: 32,
+            max_chunk: 128,
+            chunk_offset: 0,
+        }
+    }
+
+    pub fn push_write_action(&mut self, action: WriteAction) {
+        self.write_actions.push(action).unwrap();
+    }
+
+    pub fn push_flush_action(&mut self, action: FlushAction) {
+        self.flush_actions.push(action).unwrap();
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        let mut v = heapless::Vec::new();
+        v.extend_from_slice(bytes).unwrap();
+        self.actions.push(ReadAction::Bytes(v)).unwrap();
+    }
+
+    pub fn push_eof(&mut self) {
+        self.actions.push(ReadAction::Eof).unwrap();
+    }
+
+    pub fn push_error(&mut self, kind: MockSerialErrorKind) {
+        self.actions.push(ReadAction::Error(kind)).unwrap();
+    }
+
+    pub fn set_max_chunk(&mut self, max_chunk: usize) {
+        self.max_chunk = max_chunk;
+    }
+
+    pub fn set_max_reads(&mut self, max_reads: usize) {
+        self.max_reads = max_reads;
+    }
+
+    pub fn writes(&self) -> &[heapless::Vec<u8, 128>] {
+        &self.writes
+    }
+
+    pub fn flush_count(&self) -> usize {
+        self.flush_count
+    }
+
+    pub fn read_count(&self) -> usize {
+        self.read_count
+    }
+}
+
+impl embedded_io::ErrorType for ScriptedSerial {
+    type Error = MockSerialError;
+}
+
+impl embedded_io::Write for ScriptedSerial {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        let to_write = if let Some(&action) = self.write_actions.get(self.write_action_idx) {
+            self.write_action_idx += 1;
+            match action {
+                WriteAction::Partial(n) => buf.len().min(n),
+                WriteAction::Error(kind) => return Err(kind.into()),
+            }
+        } else {
+            buf.len()
+        };
+
+        self.current_write
+            .extend_from_slice(&buf[..to_write])
+            .map_err(|_| MockSerialError::BufferOverflow)?;
+        Ok(to_write)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.flush_count += 1;
+        if let Some(&action) = self.flush_actions.get(self.flush_action_idx) {
+            self.flush_action_idx += 1;
+            match action {
+                FlushAction::Ok => {}
+                FlushAction::Error(kind) => return Err(kind.into()),
+            }
+        }
+        if !self.current_write.is_empty() {
+            let mut frame = heapless::Vec::new();
+            frame
+                .extend_from_slice(&self.current_write)
+                .map_err(|_| MockSerialError::BufferOverflow)?;
+            self.writes
+                .push(frame)
+                .map_err(|_| MockSerialError::BufferOverflow)?;
+            self.current_write.clear();
+        }
+        Ok(())
+    }
+}
+
+impl embedded_io::Read for ScriptedSerial {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        // Snapshot any unflushed write frame when the driver starts reading
+        if !self.current_write.is_empty() {
+            let mut frame = heapless::Vec::new();
+            frame
+                .extend_from_slice(&self.current_write)
+                .map_err(|_| MockSerialError::BufferOverflow)?;
+            self.writes
+                .push(frame)
+                .map_err(|_| MockSerialError::BufferOverflow)?;
+            self.current_write.clear();
+        }
+
+        self.read_count += 1;
+        assert!(
+            self.read_count <= self.max_reads,
+            "Exceeded max_reads ({}) — possible infinite read loop",
+            self.max_reads
+        );
+
+        let Some(action) = self.actions.get(self.action_idx) else {
+            return Err(MockSerialError::Timeout);
+        };
+
+        match action {
+            ReadAction::Bytes(data) => {
+                let remaining = data.len() - self.chunk_offset;
+                let to_copy = remaining.min(buf.len()).min(self.max_chunk);
+                buf[..to_copy]
+                    .copy_from_slice(&data[self.chunk_offset..self.chunk_offset + to_copy]);
+                self.chunk_offset += to_copy;
+                if self.chunk_offset >= data.len() {
+                    self.action_idx += 1;
+                    self.chunk_offset = 0;
+                }
+                Ok(to_copy)
+            }
+            ReadAction::Eof => {
+                // Keep returning Ok(0) on subsequent reads just like a real EOF stream
+                Ok(0)
+            }
+            ReadAction::Error(kind) => {
+                let err = (*kind).into();
+                self.action_idx += 1;
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Calculate standard Modbus RTU CRC-16 (poly 0xA001, init 0xFFFF).
+pub fn modbus_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &byte in data {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            if crc & 0x0001 != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Build a valid Modbus RTU frame by appending the CRC-16 (little-endian).
+pub fn rtu_frame(payload: &[u8]) -> heapless::Vec<u8, 128> {
+    let mut frame = heapless::Vec::new();
+    frame.extend_from_slice(payload).unwrap();
+    let crc = modbus_crc16(payload);
+    frame.extend_from_slice(&crc.to_le_bytes()).unwrap();
+    frame
+}
+
+/// Build a valid Modbus RTU FC03 (Read Holding Registers) response frame.
+pub fn fc03_response(unit_id: u8, registers: &[u16]) -> heapless::Vec<u8, 128> {
+    let mut payload: heapless::Vec<u8, 126> = heapless::Vec::new();
+    payload.push(unit_id).unwrap();
+    payload.push(0x03).unwrap();
+    payload.push((registers.len() * 2) as u8).unwrap();
+    for &reg in registers {
+        payload.extend_from_slice(&reg.to_be_bytes()).unwrap();
+    }
+    rtu_frame(&payload)
+}
+
+/// Build a valid Modbus RTU FC16 (Write Multiple Registers) acknowledgement frame.
+pub fn fc16_response(unit_id: u8, start_reg: u16, count: u16) -> heapless::Vec<u8, 128> {
+    let mut payload: heapless::Vec<u8, 16> = heapless::Vec::new();
+    payload.push(unit_id).unwrap();
+    payload.push(0x10).unwrap();
+    payload.extend_from_slice(&start_reg.to_be_bytes()).unwrap();
+    payload.extend_from_slice(&count.to_be_bytes()).unwrap();
+    rtu_frame(&payload)
+}
+
+/// Build a valid Modbus RTU FC06 (Write Single Register) acknowledgement frame.
+pub fn fc06_response(unit_id: u8, reg: u16, value: u16) -> heapless::Vec<u8, 128> {
+    let mut payload: heapless::Vec<u8, 16> = heapless::Vec::new();
+    payload.push(unit_id).unwrap();
+    payload.push(0x06).unwrap();
+    payload.extend_from_slice(&reg.to_be_bytes()).unwrap();
+    payload.extend_from_slice(&value.to_be_bytes()).unwrap();
+    rtu_frame(&payload)
+}
+
+/// Build a valid 5-byte Modbus RTU exception response frame.
+pub fn exception_response(unit_id: u8, func: u8, exception_code: u8) -> heapless::Vec<u8, 128> {
+    rtu_frame(&[unit_id, func | 0x80, exception_code])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,8 +455,8 @@ mod tests {
         let mock = MockSerial::new();
         assert_eq!(mock.written_data().len(), 0);
         assert_eq!(mock.read_position, 0);
-        assert_eq!(mock.should_error_on_write, false);
-        assert_eq!(mock.should_error_on_read, false);
+        assert!(!mock.should_error_on_write);
+        assert!(!mock.should_error_on_read);
     }
 
     #[test]

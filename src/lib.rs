@@ -1,6 +1,7 @@
 //! This crate provides an interface for communicating and controlling the Sinilink XY series of programmable power supplies.
 //!
-//! It supports `no_std` environments by use of the `no_std` feature flag.
+//! This crate is unconditionally `no_std` for library builds (the legacy `no_std` feature flag
+//! is retained as a no-op for backwards compatibility).
 //!
 //! @TODO add table including electrical spec.
 //!
@@ -27,7 +28,7 @@
 //! * Stop bits: 1
 //! * Parity: None
 
-#![cfg_attr(feature = "no_std", no_std)]
+#![cfg_attr(not(test), no_std)]
 
 pub mod error;
 pub mod preset;
